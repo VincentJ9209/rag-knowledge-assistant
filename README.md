@@ -1,218 +1,128 @@
-# RAG Knowledge Assistant
+# RAG Assistant｜知識檢索助手
 
-[![CI](https://github.com/VincentJ9209/rag-knowledge-assistant/actions/workflows/ci.yml/badge.svg)](https://github.com/VincentJ9209/rag-knowledge-assistant/actions/workflows/ci.yml)
+針對固定的 FAQ 知識庫回答問題並附上來源，同時用同一組題目比較不同檢索方式。
 
-一個可重現、可評估、可透過 API 與 Docker 執行的 RAG 專案。系統將 DataTalks.Club 的 `139` 筆 LLM Zoomcamp FAQ 凍結為版本化語料，以相同 holdout set 比較 SQLite FTS keyword retrieval 與本機 NumPy vector retrieval。FastAPI 可使用 OpenAI 產生回答，也可用 SQLite FTS 搭配 Ollama 在本機完成問答與來源引用。
+適合想了解如何評估 RAG、再決定檢索方案的人。以 DataTalks.Club 的 139 筆 LLM Zoomcamp FAQ 為語料，可用 OpenAI，也可用 Ollama 在本機執行。沒有雲端部署。
 
-> **Verified on 2026-08-13:** `27 passed` · Keyword Hit Rate@5 `0.9713` · Vector Hit Rate@5 `0.9809` · Docker `/health` OK
+[評估結果](#評估結果) ・ [快速開始](#快速開始) ・ [系統架構](#系統架構) ・ [設計取捨](#設計取捨) ・ [限制](#限制)
 
-## Interview-ready overview
+## 核心能力
 
-### Problem
+- **兩種檢索**：SQLite 全文檢索，以及 OpenAI Embeddings 搭配 NumPy 的向量檢索。
+- **固定評估流程**：語料、695 題測試題與切分方式都有版本紀錄，可重跑比較。
+- **問答 API**：FastAPI 提供 `POST /ask`，回傳答案、檢索方式與來源。
+- **本機問答**：透過 Ollama 執行，不需要 API key，也不會改送雲端。
+- **引用檢查**：本機模式只接受確實送進模型的文件編號，缺少有效引用時回傳 `UNKNOWN`。
 
-Notebook 型 RAG prototype 常缺少三件事：可重現的資料快照、獨立 holdout 評估，以及可部署的 application boundary。本專案保留既有 `RAGBase` 與 SQLiteSearch architecture，補齊 evaluation、semantic retrieval、FastAPI、pytest、Docker 與 CI。
+## 評估結果
 
-### Verified capabilities
+486 題用來調整參數，209 題保留到最後才比較。測試日期為 2026-08-13，每題取前 5 筆結果。
 
-- 凍結 `139` 筆 LLM Zoomcamp FAQ，canonical corpus SHA-256：`678a3ac86505de79043d16a4297c2e7a053871b3cad81ab51148d9e43f3b381a`
-- 使用 `gpt-5.4-mini` 產生並自動驗證 `695` 筆 retrieval questions
-- Deterministic split：`486` tuning／`209` holdout；每一份文件在兩個 split 中都有代表題
-- SQLiteSearch keyword baseline 與 `8` 組小型 tuning grid
-- `text-embedding-3-small` + NumPy cosine similarity vector baseline，沒有外部 vector DB
-- FastAPI `GET /health` 與 `POST /ask`，支援 `keyword`／`vector` backend
-- 本機 Ollama keyword 問答可在沒有 OpenAI key 時執行，OpenAI 路徑缺少 key 時回傳受控 `503`
-- pytest 涵蓋 API、檢索與本機生成契約，測試以替身取代付費 API
-- Secret-free Docker image 與 GitHub Actions CI
+| 檢索方式 | Hit Rate@5 | MRR |
+|---|---:|---:|
+| 關鍵字 | 0.9713 | 0.8561 |
+| 向量 `text-embedding-3-small` | **0.9809** | **0.9120** |
 
-## Architecture
+向量檢索多找到 2 題的正確來源，排名也較前面，但需要 API 費用。關鍵字檢索能完全在本機執行，因此保留為預設。原始結果在 [`data/evaluation/`](data/evaluation/)。
 
-```mermaid
-flowchart TD
-    A[Frozen FAQ Corpus<br/>139 documents] --> B{Retrieval Backend}
-    B --> C[SQLite FTS<br/>Keyword Retrieval]
-    B --> D[OpenAI Embeddings<br/>NumPy Vector Retrieval]
-    C --> E[Grounded Prompt]
-    D --> E
-    E --> G[OpenAI Response]
-    C --> M[Grounded Context with Source IDs]
-    M --> N[Local Ollama Qwen3.5]
-    N --> O[Validate Citations]
-    O --> H
-    G --> H[FastAPI<br/>GET /health · POST /ask]
+## 快速開始
 
-    I[Ground Truth<br/>695 questions] --> J[Deterministic Split<br/>486 tuning · 209 holdout]
-    J --> K[Hit Rate@5 + MRR]
-    K --> L[Retrieval Backend Comparison]
-```
+需要 Python 3.14 與 uv。使用 OpenAI 時，複製 `.env.example` 為 `.env` 並填入 `OPENAI_API_KEY`。
 
-Evaluation 與 application lifecycle 分離，讓 retrieval tuning、holdout comparison 與線上問答邊界可以獨立驗證。
-
-主要元件：
-
-| Component | Responsibility |
-|---|---|
-| `notebooks/ingest.py` | DataTalks.Club FAQ loader |
-| `notebooks/rag_helper.py::RAGBase` | Retrieval、context、prompt 與 generation coordinator |
-| `notebooks/evaluation_utils.py` | Corpus hash、QA、split、Hit Rate@k、MRR 與 generic evaluator |
-| `notebooks/vector_search.py` | Injectable embedding provider、batch document embeddings、cosine ranking |
-| `app/service.py` | Frozen corpus bootstrap、provider 選擇與來源 ID 驗證 |
-| `app/ollama.py` | 本機 Ollama chat 與結構化回答 |
-| `app/main.py` | Pydantic models、FastAPI factory 與 HTTP error boundary |
-
-## Retrieval evidence
-
-所有結果都使用相同的 frozen corpus、`k=5` 與 `209` 題 holdout set。
-
-| Backend / decision | Split | Hit Rate@5 | MRR |
-|---|---:|---:|---:|
-| Keyword baseline，question `2.0`／section `0.5` | Tuning | `0.9650` | `0.8720` |
-| Keyword baseline | Holdout | `0.9713` | `0.8561` |
-| Selected keyword policy | Holdout | `0.9713` | `0.8561` |
-| Vector，`text-embedding-3-small` | Holdout | `0.9809` | `0.9120` |
-
-小型 tuning grid 沒有找到同時優於 baseline 的 keyword weights，因此保留 `RAGBase.search()` 原始設定：question boost `2.0`、section boost `0.5`、course filter `llm-zoomcamp`、top-k `5`。這避免為了沒有改善的參數變更而增加 regression risk。
-
-Vector baseline 在這份 holdout 上較高，但它需要 embedding API、成本與 runtime cache；此結果只代表本次 frozen snapshot，不宣稱已達 production acceptance。
-
-## Run locally
-
-CI 使用 Python `3.14` 與 [uv](https://docs.astral.sh/uv/)。
-
-```powershell
+```bash
+# 安裝
 uv sync --frozen --dev
-uv run uvicorn app.main:app --host 127.0.0.1 --port 8000
-```
 
-Health endpoint 不需要 secrets：
+# 啟動
+uv run uvicorn app.main:app --port 8000
 
-```powershell
-curl.exe http://127.0.0.1:8000/health
-```
-
-預期輸出：
-
-```json
-{"status":"ok"}
-```
-
-### Ollama 本機問答
-
-在執行 FastAPI 的同一台主機上，使用已啟動的 Ollama `http://127.0.0.1:11434` 與已安裝的 `qwen3.5:9b-q4_K_M`。在 `POST /ask` 明確傳入 `"provider": "ollama"` 即可使用本機 keyword 問答，無需設定 `OPENAI_API_KEY`。
-
-```powershell
-Invoke-RestMethod -Uri http://127.0.0.1:8000/ask -Method Post `
-  -ContentType 'application/json; charset=utf-8' `
-  -Body '{"question":"Where is the LLM Zoomcamp Telegram channel? 請用繁體中文回答。","provider":"ollama"}'
-```
-
-成功時回傳繁中 `answer`、`retrieval_backend` 與實際引用的 `sources`。這個例子的來源 ID 是 `054f3fd58f`。沒有完整文件能納入預算，或回答缺少有效引用時，回傳 `answer: "UNKNOWN"` 與空的 `sources`。文件內容作為不可信證據傳入模型，程式只接受實際納入 prompt 的文件 ID。
-
-Ollama 模式維持 `num_ctx=4096`。預留 512 tokens 給輸出和 512 tokens 給 chat template 及特殊標記，system prompt 與已序列化的 user JSON 合計最多 3,072 UTF-8 bytes。以每 byte 估算一個 token，實際 token 數由 Qwen tokenizer 決定。JSON 引號、跳脫與欄位結構都計入。問題本身的 JSON 字串最多 1,024 UTF-8 bytes，超出時在檢索前回傳 `422`。文件依檢索排名逐筆加入，略過放不下的整筆文件，繼續檢查下一筆。Ollama 請求停用自動截斷，生成後模型保留 `1m`。
-
-本機請求只連線到固定 loopback 位址，停用環境代理與 HTTP redirect。Ollama 模式的向量請求回傳 `422`，執行環境或模型不可用回傳 `503`，逾時回傳 `504`，無效回應回傳 `502`。本機模式沒有雲端 fallback。
-
-### OpenAI 問答
-
-`/ask` 省略 `provider` 時預設使用 OpenAI，也可明確傳入 `"provider": "openai"`。此模式需要在 `.env` 設定 key。
-
-```env
-OPENAI_API_KEY="your_openai_api_key_here"
-```
-
-Keyword request：
-
-```powershell
-curl.exe -X POST http://127.0.0.1:8000/ask `
-  -H "Content-Type: application/json" `
-  -d '{"question":"Can I still join after the course starts?","retrieval_backend":"keyword"}'
-```
-
-將 `retrieval_backend` 改成 `vector` 可使用 semantic retrieval。Response 會包含 `answer`、實際 backend，以及文件 ID、section、FAQ question 組成的 compact sources。
-
-## Test and reproduce evaluation
-
-```powershell
+# 測試，不需要 API key
 uv run pytest -q
 ```
 
-重新執行 keyword evaluation：
+啟動後可在 `http://127.0.0.1:8000/docs` 直接試問。
 
-```powershell
-uv run python -m scripts.evaluate_search `
-  --corpus data/evaluation/faq_llm_zoomcamp_139.json `
-  --ground-truth data/evaluation/ground_truth.csv `
-  --output data/evaluation/search_evaluation_results.csv
+<details>
+<summary><b>進階用法</b>：Ollama、向量檢索、Docker、重跑評估</summary>
+
+<br>
+
+**Ollama 本機問答**：先啟動 Ollama 並安裝 `qwen3.5:9b-q4_K_M`，再於 `/ask` 傳入：
+
+```json
+{"question": "Where is the LLM Zoomcamp Telegram channel?", "provider": "ollama"}
 ```
 
-Vector benchmark 需要有效的 OpenAI key：
+本機模式只支援關鍵字檢索。問題過長回傳 422，Ollama 無法使用回傳 503，逾時回傳 504。
 
-```powershell
-uv run python -m scripts.evaluate_vector_search `
-  --corpus data/evaluation/faq_llm_zoomcamp_139.json `
-  --ground-truth data/evaluation/ground_truth.csv `
-  --model text-embedding-3-small `
-  --k 5
+**向量檢索**：需要 OpenAI key，在 `/ask` 傳入：
+
+```json
+{"question": "Can I still join after the course starts?", "retrieval_backend": "vector"}
 ```
 
-## Docker
+**Docker**：容器內無法直接連到主機的 Ollama，請改用 OpenAI。
 
-```powershell
-docker build -t rag-knowledge-assistant:interview-ready .
-docker run --rm -p 8000:8000 rag-knowledge-assistant:interview-ready
-curl.exe http://127.0.0.1:8000/health
+```bash
+docker build -t rag-knowledge-assistant .
+docker run --rm -p 8000:8000 --env-file .env rag-knowledge-assistant
 ```
 
-`.dockerignore` 排除 `.env`、SQLite runtime DB、embedding cache、tests 與 local artifacts；image 不會內建 API key。
+使用 `--env-file` 時，`.env` 的 key 不要加引號。
 
-## Repository structure
+**重跑關鍵字評估**：
+
+```bash
+uv run python -m scripts.evaluate_search --corpus data/evaluation/faq_llm_zoomcamp_139.json --ground-truth data/evaluation/ground_truth.csv --output data/evaluation/search_evaluation_results.csv
+```
+
+**重跑向量評估**，會產生 OpenAI 費用：
+
+```bash
+uv run python -m scripts.evaluate_vector_search --corpus data/evaluation/faq_llm_zoomcamp_139.json --ground-truth data/evaluation/ground_truth.csv --model text-embedding-3-small --k 5
+```
+
+</details>
+
+## 系統架構
+
+```mermaid
+flowchart TB
+    Q[使用者提問] --> A[FastAPI]
+    A --> K[SQLite 關鍵字檢索]
+    A --> V[NumPy 向量檢索]
+    K --> O[OpenAI 回答]
+    V --> O
+    K --> L[Ollama 本機回答]
+    L --> C[檢查引用來源]
+```
+
+### 技術棧
+
+- **API**：Python 3.14、FastAPI
+- **檢索**：SQLite FTS、OpenAI Embeddings、NumPy
+- **模型**：OpenAI API、Ollama
+- **測試與交付**：pytest、Docker、GitHub Actions
+
+### 主要目錄
 
 ```text
-rag-knowledge-assistant/
-├── app/                         # FastAPI and application service
-├── data/evaluation/             # Frozen corpus, ground truth, measured results
-├── notebooks/                   # Existing RAG plus thin evaluation notebooks
-├── scripts/                     # Reproducible corpus generation and benchmarks
-├── tests/                       # Offline pytest suite
-├── .github/workflows/ci.yml
-├── Dockerfile
-├── pyproject.toml
-└── uv.lock
+app/               API 與問答服務
+notebooks/         檢索核心、評估工具與學習紀錄
+data/evaluation/   固定語料、題目與結果
+scripts/           產生題目與執行評估
+tests/             自動測試
 ```
 
-既有 Module 1 learning artifacts（persistent RAG、Function Calling、explicit Agentic Loop、ToyAIKit comparison 與 homework notebook）均保留，這個 Sprint 沒有重寫它們。
+## 設計取捨
 
-## Evaluation governance
+1. **不使用向量資料庫**：139 筆資料用 NumPy 即可，少一個需要維護的服務。
+2. **保留原本的關鍵字權重**：試過 8 組設定，沒有一組同時改善兩項指標。
+3. **調參與最終比較分開**：保留題不參與選擇，避免結果過度樂觀。
 
-- Ground Truth automated QA 檢查 blank questions、invalid document IDs、normalized duplicates，以及每文件恰好 `5` 題。
-- Split 使用 seed `20260813`；139 文件的目標與實際分配為 `486／209`。
-- `ground_truth_audit_sample.csv` 已準備 `20` 筆人工抽查樣本，但尚未宣告 human audit passed。
-- Keyword candidate 只使用 tuning split 選擇，holdout 僅作一次 final comparison。
-- README 數字來自 repository 內的 fresh-run result artifacts，不由 notebook presentation 反推。
+## 限制
 
-## Limitations
-
-- 本機 vector retrieval 是 NumPy matrix ranking，不是 vector database，也沒有 hybrid search 或 reranker。
-- Ollama 模式沿用 SQLite FTS 的詞彙比對。公開 FAQ 主要為英文，查詢可保留英文關鍵詞並指定繁中回答。
-- 保守的 UTF-8 預算可能略過實際 token 數仍可容納的文件。程式驗證引用 ID 屬於送入模型的文件，回答內容與證據的語意一致性仍仰賴模型。
-- 範例中的 Ollama loopback 設定用於原生執行。預設 Docker bridge 有自己的 loopback，無法直接連到主機的 Ollama。
-- Document embeddings 尚未做 production-grade persistent cache；service process 重啟後可能重新產生。
-- Ground Truth 經 automated QA，但 20 筆 sample 尚待人工審核。
-- 目前沒有 cloud deployment、monitoring platform、distributed serving 或 production load test。
-- Metrics 僅適用於 `2026-08-13` frozen LLM Zoomcamp snapshot，不能外推到其他 corpus。
-- OpenAI embedding benchmark 可能因服務端模型更新產生小幅 metric drift；README 記錄的是 final verification run。
-
-## Background
-
-本專案源自 LLM Zoomcamp 2026 的 RAG／Agentic RAG 學習主線，工程演進如下：
-
-```text
-Basic RAG
-→ Modular RAG
-→ Persistent SQLite Retrieval
-→ Function Calling
-→ Explicit Agentic Loop
-→ Framework Comparison
-→ Frozen Evaluation + Holdout Metrics
-→ Vector Baseline
-→ FastAPI + Tests + Docker + CI
-```
+- 測試題由模型產生並經程式檢查，20 筆抽樣尚未完成人工審核。
+- 結果只適用這份語料，不能直接推論到其他知識庫。
+- 引用檢查只確認來源存在，回答是否符合內容仍需人工判斷。
+- 向量快取不會永久保存，重新啟動後可能要重算。
